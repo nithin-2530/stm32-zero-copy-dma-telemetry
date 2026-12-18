@@ -1,0 +1,19 @@
+# Build artifacts
+sim_build/
+*.exe
+*.o
+*.elf
+*.bin
+*.hex
+*.map
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
