@@ -4,24 +4,10 @@ A bare-metal C11 firmware stack for STM32F4 (`USART1` + `DMA2`, `SPI3` `SSD1315`
 
 The whole point is avoiding naive polling, single-byte UART interrupts, and extra buffer copies. Received bytes land in circular DMA RAM via `HT`, `TC`, and `IDLE` interrupts and get scanned directly inside a lock-free SPSC ring buffer; outbound packets are COBS-encoded and CRC-16 signed straight into a lock-free Bip-Buffer so `DMA2_Stream7` streams contiguous bursts with zero intermediate staging copies.
 
-## Data Flow
+## RX and TX Paths
 
-```text
-RX path:
-  USART1->DR --(DMA2 Stream 2, CIRC)--> rx_dma_buf[256]
-       |  (HTIF2 / TCIF2 / USART IDLE)
-       v
-  uart_dma_rx_sync() --(spsc_write)--> rx_ring (2048B lock-free SPSC)
-                                            |  (spsc_peek_contiguous + memchr 0x00)
-                                            v
-                                       COBS decode + CRC-16 --> on_rx_packet()
-
-TX path:
-  tlm_packet_encode_wire() --(in-place COBS + CRC-16)--> tx_bip (2048B Bip-Buffer)
-                                                              |  (zc_bip_peek -> M0AR/NDTR)
-                                                              v
-                                                         DMA2 Stream 7 --(TCIF7 ISR chaining)--> USART1->DR
-```
+- **RX (`USART1_RX` -> `DMA2_Stream2` -> SPSC Ring):** `DMA2_Stream2` runs in circular mode into a 256-byte hardware buffer. Half-transfer (`HTIF2`), transfer-complete (`TCIF2`), and UART idle-line (`USART_SR_IDLE`) interrupts call `uart_dma_rx_sync()`, advancing the producer index of a 2,048-byte lock-free SPSC ring (`zc_spsc_ring.c`). The main loop scans contiguous slices in place for `0x00` frame delimiters and runs COBS decode + CRC-16 check directly into the application packet handler.
+- **TX (In-Place Encode -> Bip-Buffer -> `DMA2_Stream7` -> `USART1_TX`):** `tlm_packet_encode_wire()` reserves a contiguous slice from a 2,048-byte lock-free Bip-Buffer (`zc_bip_reserve`), writes the COBS-encoded frame and CRC-16 directly into that slice, and commits the actual length. `DMA2_Stream7` points `M0AR` and `NDTR` straight at the committed Bip-Buffer region and chains any queued follow-up region inside the `TCIF7` ISR once transmission finishes.
 
 ## Wire Packet Format
 
@@ -36,31 +22,13 @@ Every frame is COBS-encoded and terminated with a `0x00` delimiter byte so damag
 | `payload` | N B | Raw binary payload |
 | `crc16` | 2 B | Big-endian CRC-16-CCITT (`poly 0x1021`, `init 0xFFFF`) over header + payload |
 
-## Repo Layout
+## Directory Structure
 
-```text
-stm32-zero-copy-dma-telemetry/
-├── include/
-│   ├── fw_arch.h            # Acquire/release atomics (C11 stdatomic on host, DMB on ARM)
-│   ├── stm32f4_regs.h       # RM0383 register structs (physical MMIO or host HIL externs)
-│   ├── zc_spsc_ring.h       # Lock-free SPSC byte ring & zero-copy Bip-Buffer APIs
-│   ├── cobs_crc16.h         # COBS framing & CRC-16-CCITT packet helpers
-│   ├── stm32_uart_dma.h     # Circular RX DMA + Bip-Buffer TX DMA driver context
-│   ├── sched_wdog.h         # Cooperative DWT WCET scheduler + IWDG .noinit fault log
-│   └── ssd1315_oled_spi.h   # SPI3 128x64 page buffer OLED driver
-├── src/                     # Portable C11 firmware implementations
-├── target/
-│   ├── stm32f411ce.ld       # Flash/SRAM + NOLOAD .noinit linker script
-│   ├── startup_stm32f4.c    # Cortex-M4 Reset_Handler and NVIC vector table
-│   └── main_stm32.c         # Bare-metal main loop (fault recovery, RX/TX, OLED, IWDG)
-├── hil/
-│   ├── stm32f4_hil_bus.h    # PC register-level peripheral simulator interface
-│   └── stm32f4_hil_bus.c    # DMA2 Stream2/7, USART1 IDLE, SPI3, IWDG, DWT simulation
-├── tests/
-│   ├── test_hil_suite.c     # 6-suite deterministic HIL testbench
-│   └── test_spsc_threads.c  # Multi-threaded C11 atomics + pthread throughput stress test
-└── run_tests.py             # Builds & runs HIL, pthread stress, and freestanding target check
-```
+- `include/` & `src/` - Portable C11 firmware modules: acquire/release atomics (`fw_arch.h`), STM32F4 register definitions (`stm32f4_regs.h`), lock-free SPSC ring and Bip-Buffer (`zc_spsc_ring`), COBS + CRC-16 framing (`cobs_crc16`), UART DMA driver (`stm32_uart_dma`), DWT cooperative scheduler + `.noinit` watchdog fault logger (`sched_wdog`), and SPI3 SSD1315 OLED driver (`ssd1315_oled_spi`).
+- `target/` - Cortex-M4 startup code (`startup_stm32f4.c`), linker script with `NOLOAD` `.noinit` section (`stm32f411ce.ld`), and bare-metal entry loop (`main_stm32.c`).
+- `hil/` - Host-side register-level STM32F4 peripheral simulator (`DMA2` Streams 2 & 7, `USART1` `IDLE`, `SPI3`, `IWDG`, `DWT`).
+- `tests/` - 6-suite deterministic HIL testbench (`test_hil_suite.c`) and multi-threaded `pthread` concurrency stress test (`test_spsc_threads.c`).
+- `run_tests.py` - Builds and runs the HIL suite, `pthread` stress test, and `-ffreestanding -DFW_TARGET_STM32F4` compile check.
 
 ## Verified Results (`python run_tests.py`)
 
@@ -74,8 +42,8 @@ Compiled with GCC 15.1.0 using `-std=c11 -Wall -Wextra -Werror -O2` (zero warnin
    - Zero-copy TX DMA ISR descriptor chaining (`1,088` bytes / `32` frames) looped straight back into RX DMA
    - Cooperative `DWT->CYCCNT` WCET profiling, `IWDG` kick checks, simulated task hang writing a CRC-protected `.noinit` fault breadcrumb, warm-reset recovery on boot, and `SPI3` `SSD1315` `1,024`-byte framebuffer flush
 2. **Multi-Threaded Lock-Free Concurrency Stress (`tests/test_spsc_threads.c` with `pthread`):**
-   - **SPSC Byte Ring:** `1,000,000` variable-length messages (`16.69 MB`) across a `4 KB` ring — `0` errors
-   - **Lock-Free Bip-Buffer:** `500,000` variable-length frames (`12.64 MB`) across a `4 KB` arena — `0` errors
+   - **SPSC Byte Ring:** `1,000,000` variable-length messages (`16.69 MB`) across a `4 KB` ring: `0` errors
+   - **Lock-Free Bip-Buffer:** `500,000` variable-length frames (`12.64 MB`) across a `4 KB` arena: `0` errors
 3. **Freestanding Target Build Check:**
    - All 7 target `.c` translation units compile cleanly with `-ffreestanding -DFW_TARGET_STM32F4 -Wall -Wextra -Werror`.
 
